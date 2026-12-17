@@ -1,0 +1,8 @@
+{
+  "name": "practica9-reloj-digital",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test"
+  }
+}

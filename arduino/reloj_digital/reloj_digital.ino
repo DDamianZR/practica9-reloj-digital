@@ -1,337 +1,196 @@
 /*
-  Práctica 8 - Reloj digital (Arduino UNO)
-  ------------------------------------------------------------
-  El reloj se implementa como una CASCADA DE CONTADORES, igual
-  que un reloj digital hecho con circuitos lógicos:
+  Práctica 9: reloj digital (horas, minutos y segundos) con Arduino UNO y LCD 16x2
 
-    CLK 1 Hz -> U_seg (mod 10) -> D_seg (mod 6) -> U_min (mod 10)
-             -> D_min (mod 6)  -> HORAS (mod 24: U_hr + D_hr)
+  El reloj es una CASCADA DE CONTADORES, igual que uno hecho con circuitos lógicos:
 
-  Cada contador genera un "acarreo" (carry) cuando regresa a 0,
-  y ese acarreo es el pulso de reloj del siguiente contador.
+    CLK 1 Hz -> U seg (mod 10) -> D seg (mod 6) -> U min (mod 10) -> D min (mod 6) -> HORAS (mod 24)
 
-  Salidas:
-    - Monitor Serie (siempre)          -> 9600 baudios
-    - LCD 16x2 (TIPO_LCD): 2 = LCD normal de 16 pines, 1 = con módulo I2C
-    - 6 LEDs: segundos en binario (opcional) -> USE_LEDS 1
-    - LED integrado (D13): parpadea a 1 Hz (el "CLK")
+  Cada contador, al regresar a 0, genera un acarreo que es el pulso de reloj del siguiente.
+  Equivalente en hardware: contadores 74LS90 / 74LS160 (uno por dígito), compuertas para
+  detectar el 6 y el 24, y un oscilador de 1 Hz (cristal de 32.768 kHz dividido, o un RTC).
 
-  Entradas:
-    - D2: botón +HORA    (a GND, se usa INPUT_PULLUP: no requiere resistencia)
-    - D3: botón +MINUTO  (a GND, se usa INPUT_PULLUP: no requiere resistencia)
-    - Monitor Serie: escribir  T hh:mm:ss  y Enter para fijar la hora
+  Base de tiempo: millis() del Arduino (no se usa módulo RTC). Con un DS3231 o DS1307 la hora
+  se leería por I2C con las librerías Wire.h y RTClib.h; aquí A4/A5 no se usan para I2C.
 
-  Base de tiempo:
-    - Sin RTC (USE_RTC 0): se usa millis() (cristal del Arduino).
-    - Con RTC (USE_RTC 3231 o 1307): se usa el módulo DS3231/DS1307
-      por I2C (A4 = SDA, A5 = SCL) y la hora se conserva sin energía.
+  Conexiones:
+    D2       botón +HORA (a GND, INPUT_PULLUP): suma una hora (23 pasa a 00)
+    D3       botón +MIN  (a GND, INPUT_PULLUP): suma un minuto y pone los segundos en 00
+    D4..D7   LEDs Q3, Q2, Q1, Q0: unidades de segundo en BCD (220 ohms a GND cada uno)
+    A5       potenciómetro VEL: a la izquierda, tiempo real; al girarlo el reloj se acelera
+    D13      LED "L" de la placa: cambia en cada pulso de un segundo
+    LCD 16x2 de 16 pines: RS=A0, E=A1, D4=A2, D5=A3, D6=D11, D7=D12, RW a GND,
+             contraste (V0) al cursor de un potenciómetro de 10 k
+
+  Monitor serie a 9600 baudios: envía  T hh:mm:ss  para fijar la hora (por ejemplo T 23:59:50).
 */
+#include <LiquidCrystal.h>
 
-// ====================== CONFIGURACIÓN ======================
-#define TIPO_LCD    2      // 0 = sin LCD
-                           // 1 = LCD con módulo I2C atrás (4 pines: GND VCC SDA SCL)
-                           // 2 = LCD normal de 16 pines (sin módulo)
-#define LCD_ADDR    0x27   // solo I2C: si no muestra nada, prueba 0x3F
-#define USE_RTC     0      // 0 = sin RTC, 3231 = DS3231, 1307 = DS1307
-#define USE_LEDS    1      // 1 = segundos en binario en 6 LEDs (D4..D9)
+LiquidCrystal lcd(A0, A1, A2, A3, 11, 12);   // RS, E, D4, D5, D6, D7
 
-// ========================= PINES ===========================
-const uint8_t PIN_BTN_HORA = 2;
-const uint8_t PIN_BTN_MIN  = 3;
-const uint8_t PIN_CLK_LED  = LED_BUILTIN;                 // D13
-const uint8_t PIN_LEDS[6]  = {4, 5, 6, 7, 8, 9};          // bit0 .. bit5
-// LCD de 16 pines (TIPO_LCD 2): RS, E, D4, D5, D6, D7
-// (los pines analógicos A0..A3 funcionan como digitales)
-const uint8_t LCD_RS = 12, LCD_E = 11, LCD_D4 = A0, LCD_D5 = A1, LCD_D6 = A2, LCD_D7 = A3;
+const uint8_t PIN_HORA = 2, PIN_MIN = 3;
+const uint8_t PIN_Q[4] = {7, 6, 5, 4};        // Q0, Q1, Q2, Q3 de las unidades de segundo
+const uint8_t PIN_VEL = A5;
+const uint8_t PIN_LATIDO = LED_BUILTIN;       // D13
+const unsigned long REBOTE_MS = 30;
 
-// ======================= LIBRERÍAS =========================
-#if TIPO_LCD == 1 || USE_RTC
-  #include <Wire.h>
-#endif
-#if TIPO_LCD == 1
-  #include <LiquidCrystal_I2C.h>   // "LiquidCrystal I2C" de Frank de Brabander
-  LiquidCrystal_I2C lcd(LCD_ADDR, 16, 2);
-#elif TIPO_LCD == 2
-  #include <LiquidCrystal.h>       // ya viene instalada en el Arduino IDE
-  LiquidCrystal lcd(LCD_RS, LCD_E, LCD_D4, LCD_D5, LCD_D6, LCD_D7);
-#endif
-#if USE_RTC
-  #include <RTClib.h>              // "RTClib" de Adafruit
-  #if USE_RTC == 3231
-    RTC_DS3231 rtc;
-  #else
-    RTC_DS1307 rtc;
-  #endif
-#endif
+// Cada dígito es un contador BCD independiente. Hora inicial: 12:00:00.
+uint8_t uSeg = 0, dSeg = 0;   // unidades (mod 10) y decenas (mod 6) de segundo
+uint8_t uMin = 0, dMin = 0;   // unidades (mod 10) y decenas (mod 6) de minuto
+uint8_t uHr = 2, dHr = 1;     // horas: contador mod 24 con dos dígitos BCD
 
-// ================ CONTADORES (estado del reloj) ============
-// Cada dígito es un contador BCD independiente.
-uint8_t uSeg = 0, dSeg = 0;   // unidades (mod 10) y decenas (mod 6) de segundos
-uint8_t uMin = 0, dMin = 0;   // unidades (mod 10) y decenas (mod 6) de minutos
-uint8_t uHr  = 0, dHr  = 0;   // horas: contador mod 24 formado por dos dígitos BCD
+bool latido = false;
+unsigned long tReloj = 0;     // instante del último pulso de un segundo
+unsigned int perAnterior = 0;           // para detectar que cambió la velocidad
+unsigned int factorVisto = 0; // factor de velocidad que está escrito en el LCD
 
-unsigned long tAnterior = 0;  // instante del último pulso de 1 Hz
-bool clk = false;             // nivel actual del "reloj" (LED D13)
+char linea[16];               // comando recibido por Serial
+uint8_t nLinea = 0;
+bool lineaLarga = false;
 
-// Estado de cada botón (se usa para el antirrebote)
-struct Boton {
-  uint8_t pin;
-  bool estable;            // último estado estable (HIGH = suelto)
-  bool lectura;            // última lectura cruda
-  unsigned long tCambio;   // instante del último cambio crudo
-  unsigned long tRepetir;  // siguiente repetición automática (0 = no repetir)
-  bool armado;             // true cuando se ha visto el botón suelto al menos una vez
-};
-Boton btnHora = {PIN_BTN_HORA, HIGH, HIGH, 0, 0, false};
-Boton btnMin  = {PIN_BTN_MIN,  HIGH, HIGH, 0, 0, false};
+// Botón con antirrebote: acepta el cambio de inmediato y luego ignora el pin 30 ms.
+struct Boton { uint8_t pin; bool nivel; unsigned long t; };
+Boton bHora = {PIN_HORA, false, 0}, bMin = {PIN_MIN, false, 0};
 
-// ================== LÓGICA DE CONTADORES ===================
-// Contador de horas mod 24: cuenta 00..23. Cuando llega a 24
-// (dHr = 2 y uHr = 4) se reinicia, igual que la compuerta AND
-// que detecta "24" en el circuito lógico.
+// Devuelve 1 al presionar, -1 al soltar y 0 si no cambió.
+int8_t leer(Boton &b) {
+  bool n = digitalRead(b.pin) == LOW;
+  if (n != b.nivel && millis() - b.t >= REBOTE_MS) { b.nivel = n; b.t = millis(); return n ? 1 : -1; }
+  return 0;
+}
+
+// Milisegundos reales que dura un "segundo" del reloj.
+unsigned int periodo() {
+  int v = analogRead(PIN_VEL);
+  if (v < 24) return 1000;
+  return map(v, 24, 1023, 500, 25);
+}
+
+// ---------- Cascada de contadores ----------
+// Horas, mod 24: al llegar a 24 (dHr = 2 y uHr = 4) se reinician los dos dígitos.
 void pulsoHoras() {
-  if (++uHr == 10) { uHr = 0; dHr++; }
-  if (dHr == 2 && uHr == 4) { dHr = 0; uHr = 0; }
+  uHr++;
+  if (dHr == 2 && uHr == 4) { uHr = 0; dHr = 0; }
+  else if (uHr == 10) { uHr = 0; dHr++; }
 }
 
-// Contador de minutos 00..59. Devuelve true si hubo acarreo (59 -> 00).
+// Minutos, mod 60. Devuelve true si hubo acarreo hacia las horas.
 bool pulsoMinutos() {
-  if (++uMin == 10) {           // U_min mod 10
-    uMin = 0;
-    if (++dMin == 6) {          // D_min mod 6
-      dMin = 0;
-      return true;              // carry hacia horas
-    }
+  uMin++;
+  if (uMin == 10) {
+    uMin = 0; dMin++;
+    if (dMin == 6) { dMin = 0; return true; }
   }
   return false;
 }
 
-// Pulso de 1 Hz: entra a U_seg y se propaga en cascada.
+// Segundos, mod 60: el acarreo de cada contador es el reloj del siguiente.
 void pulsoSegundos() {
-  if (++uSeg == 10) {           // U_seg mod 10
-    uSeg = 0;
-    if (++dSeg == 6) {          // D_seg mod 6
+  uSeg++;
+  if (uSeg == 10) {                       // acarreo de U seg a D seg
+    uSeg = 0; dSeg++;
+    if (dSeg == 6) {                      // acarreo de segundos a minutos
       dSeg = 0;
-      if (pulsoMinutos()) pulsoHoras();
+      if (pulsoMinutos()) pulsoHoras();   // acarreo de minutos a horas
     }
   }
 }
 
-uint8_t horas()    { return dHr * 10 + uHr; }
-uint8_t minutos()  { return dMin * 10 + uMin; }
-uint8_t segundos() { return dSeg * 10 + uSeg; }
-
-void fijarHora(uint8_t h, uint8_t m, uint8_t s) {
-  dHr = (h % 24) / 10;  uHr = (h % 24) % 10;
-  dMin = (m % 60) / 10; uMin = (m % 60) % 10;
-  dSeg = (s % 60) / 10; uSeg = (s % 60) % 10;
-#if USE_RTC
-  rtc.adjust(DateTime(2026, 1, 1, horas(), minutos(), segundos()));
-#endif
-  tAnterior = millis();
+void imprimirHora(Print &p) {
+  p.print(dHr); p.print(uHr); p.print(':');
+  p.print(dMin); p.print(uMin); p.print(':');
+  p.print(dSeg); p.print(uSeg);
 }
 
-// =================== BOTONES CON ANTIRREBOTE ===============
-// Detecta el flanco de bajada (botón presionado) con 40 ms de
-// antirrebote. Si se mantiene presionado, repite cada 250 ms.
-// Un botón que ya está en LOW al encender (mal conectado) se
-// ignora hasta que se suelte, para que no cuente solo.
-const unsigned long T_REBOTE   = 40;
-const unsigned long T_ESPERA   = 600;   // antes de empezar a repetir
-const unsigned long T_REPETIR  = 250;
-
-bool presionado(Boton &b) {
-  unsigned long ahora = millis();
-  bool l = digitalRead(b.pin);
-  if (l != b.lectura) { b.lectura = l; b.tCambio = ahora; }
-
-  if (ahora - b.tCambio >= T_REBOTE && l != b.estable) {
-    b.estable = l;
-    if (l == HIGH) {                      // se soltó
-      b.armado = true;
-      b.tRepetir = 0;
-    } else if (b.armado) {                // se acaba de presionar
-      b.tRepetir = ahora + T_ESPERA;
-      return true;
-    }
-  }
-  if (b.estable == LOW && b.tRepetir != 0 && (long)(ahora - b.tRepetir) >= 0) {
-    b.tRepetir = ahora + T_REPETIR;       // repetición al mantener
-    return true;
-  }
-  return false;
-}
-
-void iniciarBoton(Boton &b, const __FlashStringHelper *nombre) {
-  b.lectura = b.estable = digitalRead(b.pin);
-  b.armado = (b.estable == HIGH);
-  b.tCambio = millis();
-  if (!b.armado) {
-    Serial.print(F("AVISO: el boton "));
-    Serial.print(nombre);
-    Serial.println(F(" esta presionado al encender. Revisa su conexion"));
-    Serial.println(F("       (usa patas en diagonal). Se ignora hasta soltarlo."));
-  }
-}
-
-// ========================= SALIDAS =========================
-void dos(Print &p, uint8_t v) { if (v < 10) p.print('0'); p.print(v); }
-
+// LEDs y primera línea del LCD. Se llama solo cuando la hora cambia.
 void mostrar() {
-  // Monitor serie
-  dos(Serial, horas());   Serial.print(':');
-  dos(Serial, minutos()); Serial.print(':');
-  dos(Serial, segundos());
-  Serial.print("   BCD seg = ");
-  for (int8_t i = 2; i >= 0; i--) Serial.print(bitRead(dSeg, i));
-  Serial.print(' ');
-  for (int8_t i = 3; i >= 0; i--) Serial.print(bitRead(uSeg, i));
-  Serial.println();
-
-#if TIPO_LCD
+  for (uint8_t b = 0; b < 4; b++) digitalWrite(PIN_Q[b], bitRead(uSeg, b) ? HIGH : LOW);
+  digitalWrite(PIN_LATIDO, latido ? HIGH : LOW);
   lcd.setCursor(4, 0);
-  dos(lcd, horas());   lcd.print(':');
-  dos(lcd, minutos()); lcd.print(':');
-  dos(lcd, segundos());
+  imprimirHora(lcd);
+}
+
+// Segunda línea del LCD: cuántas veces más rápido que el tiempo real corre el reloj.
+void mostrarVelocidad(unsigned int f) {
+  factorVisto = f;
   lcd.setCursor(0, 1);
-  lcd.print("Seg bin: ");
-  for (int8_t i = 5; i >= 0; i--) lcd.print(bitRead(segundos(), i));
-#endif
-
-#if USE_LEDS
-  uint8_t s = segundos();
-  for (uint8_t i = 0; i < 6; i++) digitalWrite(PIN_LEDS[i], bitRead(s, i));
-#endif
+  lcd.print(F("Tiempo x")); lcd.print(f);
+  lcd.print(F("  "));                      // borra dígitos sobrantes
 }
 
-// Lee "T hh:mm:ss" desde el Monitor Serie para fijar la hora.
-void leerSerie() {
-  if (!Serial.available()) return;
-  String linea = Serial.readStringUntil('\n');
-  linea.trim();
-  int h, m, s;
-  if ((linea[0] == 'T' || linea[0] == 't') &&
-      sscanf(linea.c_str() + 1, "%d:%d:%d", &h, &m, &s) == 3) {
-    fijarHora(h, m, s);
-    Serial.println(F("Hora ajustada."));
-    mostrar();
-  }
+// Lee  hh:mm:ss  (uno o dos dígitos por campo). Devuelve false si el formato o el rango no son válidos.
+bool leerNumero(const char *&p, uint8_t &v) {
+  if (*p < '0' || *p > '9') return false;
+  v = *p++ - '0';
+  if (*p >= '0' && *p <= '9') v = v * 10 + (*p++ - '0');
+  return true;
 }
 
-// ========================== SETUP ==========================
-void setup() {
-  Serial.begin(9600);
-  Serial.setTimeout(50);
-
-  pinMode(PIN_BTN_HORA, INPUT_PULLUP);
-  pinMode(PIN_BTN_MIN,  INPUT_PULLUP);
-  pinMode(PIN_CLK_LED,  OUTPUT);
-#if USE_LEDS
-  for (uint8_t i = 0; i < 6; i++) pinMode(PIN_LEDS[i], OUTPUT);
-#endif
-
-#if TIPO_LCD == 1
-  lcd.init();
-  lcd.backlight();
-  lcd.clear();
-#elif TIPO_LCD == 2
-  lcd.begin(16, 2);
-  lcd.clear();
-#endif
-
-  // ---- Prueba de arranque (1.5 s): todo encendido ----
-  // Si algún LED no prende o el LCD no muestra el texto,
-  // revisa esa conexión antes de seguir.
-  Serial.println(F("Reloj digital - Practica 8"));
-  Serial.println(F("Prueba: LEDs D4..D9 y D13 encendidos 1.5 s"));
-#if USE_LEDS
-  for (uint8_t i = 0; i < 6; i++) digitalWrite(PIN_LEDS[i], HIGH);
-#endif
-  digitalWrite(PIN_CLK_LED, HIGH);
-#if TIPO_LCD
-  lcd.setCursor(0, 0); lcd.print(F("  Practica 8"));
-  lcd.setCursor(0, 1); lcd.print(F(" Reloj digital"));
-#endif
-  delay(1500);
-#if USE_LEDS
-  for (uint8_t i = 0; i < 6; i++) digitalWrite(PIN_LEDS[i], LOW);
-#endif
-  digitalWrite(PIN_CLK_LED, LOW);
-#if TIPO_LCD
-  lcd.clear();
-#endif
-
-  iniciarBoton(btnHora, F("+HORA (D2)"));
-  iniciarBoton(btnMin,  F("+MIN (D3)"));
-
-#if USE_RTC
-  if (!rtc.begin()) {
-    Serial.println(F("No se encontro el RTC. Revisa SDA(A4)/SCL(A5)."));
-    while (true) {}
+void procesarLinea() {
+  linea[nLinea] = '\0';
+  const char *p = linea;
+  uint8_t h, m, s;
+  bool ok = !lineaLarga && (*p == 'T' || *p == 't');
+  if (ok) {
+    p++;
+    while (*p == ' ') p++;
+    ok = leerNumero(p, h) && *p++ == ':' && leerNumero(p, m) && *p++ == ':' && leerNumero(p, s) && *p == '\0'
+         && h <= 23 && m <= 59 && s <= 59;
   }
-  #if USE_RTC == 3231
-    bool sinHora = rtc.lostPower();
-  #else
-    bool sinHora = !rtc.isrunning();
-  #endif
-  if (sinHora) rtc.adjust(DateTime(F(__DATE__), F(__TIME__)));
-  DateTime t = rtc.now();
-  fijarHora(t.hour(), t.minute(), t.second());
-#else
-  // Sin RTC se arranca con la hora de compilación (aprox.).
-  int h, m, s;
-  sscanf(__TIME__, "%d:%d:%d", &h, &m, &s);
-  fijarHora(h, m, s);
-#endif
-
-  Serial.println(F("D2 = +hora, D3 = +minuto, o escribe: T hh:mm:ss"));
+  if (!ok) { Serial.println(F("Formato: T hh:mm:ss (de 00:00:00 a 23:59:59)")); return; }
+  dHr = h / 10; uHr = h % 10; dMin = m / 10; uMin = m % 10; dSeg = s / 10; uSeg = s % 10;
   mostrar();
+  Serial.print(F("T -> ")); imprimirHora(Serial); Serial.println();
 }
 
-// =========================== LOOP ==========================
+void setup() {
+  pinMode(PIN_HORA, INPUT_PULLUP);
+  pinMode(PIN_MIN, INPUT_PULLUP);
+  for (uint8_t b = 0; b < 4; b++) pinMode(PIN_Q[b], OUTPUT);
+  pinMode(PIN_LATIDO, OUTPUT);
+  lcd.begin(16, 2);
+  Serial.begin(9600);
+  Serial.println(F("Practica 9: reloj digital (cascada de contadores)"));
+  Serial.println(F("+HORA=D2 +MIN=D3 VEL=A5. Envia T hh:mm:ss para fijar la hora."));
+  mostrar();
+  mostrarVelocidad(1000 / periodo());
+  imprimirHora(Serial); Serial.println();
+}
+
 void loop() {
-  unsigned long ahora = millis();
-
-  // ---- Base de tiempo: genera el pulso de 1 Hz ----
-#if USE_RTC
-  static uint8_t ultimoSeg = 255;
-  DateTime t = rtc.now();
-  if (t.second() != ultimoSeg) {
-    ultimoSeg = t.second();
-    dHr = t.hour() / 10;   uHr = t.hour() % 10;
-    dMin = t.minute() / 10; uMin = t.minute() % 10;
-    dSeg = t.second() / 10; uSeg = t.second() % 10;
-    tAnterior = ahora;
-    mostrar();
+  if (leer(bHora) == 1) {                       // ajuste de hora
+    pulsoHoras(); mostrar();
+    Serial.print(F("+HORA -> ")); imprimirHora(Serial); Serial.println();
   }
-#else
-  if (ahora - tAnterior >= 1000) {
-    tAnterior += 1000;       // se suma 1000 (no "= ahora") para no acumular error
+  if (leer(bMin) == 1) {                        // ajuste de minuto (sin acarreo a horas)
+    pulsoMinutos(); uSeg = 0; dSeg = 0; mostrar();
+    Serial.print(F("+MIN -> ")); imprimirHora(Serial); Serial.println();
+  }
+
+  unsigned int per = periodo();                 // base de tiempo con millis()
+
+  if (per != perAnterior) {                     // al cambiar la velocidad no se acumulan pulsos atrasados
+
+    perAnterior = per;
+
+    if (per != 0 && millis() - tReloj > per) tReloj = millis() - per;
+
+  }
+  if (1000 / per != factorVisto) mostrarVelocidad(1000 / per);
+  while (millis() - tReloj >= per) {            // "tReloj += per" evita que el reloj se atrase
+    tReloj += per;
     pulsoSegundos();
+    latido = !latido;
     mostrar();
-  }
-#endif
-
-  // CLK visible en D13: el conteo ocurre en el FLANCO DE BAJADA
-  // (igual que los flip-flops del circuito lógico): bajo justo
-  // después del pulso, alto en la segunda mitad del segundo.
-  bool nuevoClk = (ahora - tAnterior) >= 500;
-  if (nuevoClk != clk) { clk = nuevoClk; digitalWrite(PIN_CLK_LED, clk); }
-
-  // ---- Ajuste de hora con botones ----
-  if (presionado(btnHora)) {
-    Serial.println(F("[D2] +HORA"));
-    pulsoHoras();                       // +1 hora (23 -> 00)
-    fijarHora(horas(), minutos(), segundos());
-    mostrar();
-  }
-  if (presionado(btnMin)) {
-    Serial.println(F("[D3] +MIN"));
-    // +1 minuto SIN acarreo a horas (59 -> 00), y segundos a 00
-    if (++uMin == 10) { uMin = 0; if (++dMin == 6) dMin = 0; }
-    fijarHora(horas(), minutos(), 0);
-    mostrar();
+    imprimirHora(Serial); Serial.println();
   }
 
-  leerSerie();
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c == '\r') continue;
+    if (c == '\n') {
+      if (nLinea > 0 || lineaLarga) procesarLinea();
+      nLinea = 0; lineaLarga = false;
+    } else if (nLinea < 15) linea[nLinea++] = c;
+    else lineaLarga = true;
+  }
 }
